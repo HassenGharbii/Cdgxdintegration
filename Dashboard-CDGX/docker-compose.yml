@@ -37,6 +37,9 @@ services:
       TX2_API_URL: ${TX2_API_URL:-http://10.136.115.100:8000}
       # Browser origins allowed by CORS (CSV): the dashboard page address must be listed.
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:5173,http://localhost:3000,http://192.168.254.197:5173}
+    volumes:
+      # List of Jetsons shown on the counting page; edit it and reload the page (no rebuild).
+      - ./backend/jetsons.json:/usr/src/app/jetsons.json:ro
     restart: unless-stopped
 
   pinger:

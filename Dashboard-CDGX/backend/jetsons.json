@@ -1,0 +1,9 @@
+[
+  { "name": "SRV-TEST",    "train": "Test", "voiture": "",    "ip": "10.136.115.100" },
+  { "name": "613-SRV-VE2", "train": "613",  "voiture": "VE2", "ip": "10.152.107.100" },
+  { "name": "613-SRV-VC1", "train": "613",  "voiture": "VC1", "ip": "10.152.107.101" },
+  { "name": "409-SRV-VE2", "train": "409",  "voiture": "VE2", "ip": "10.136.75.100" },
+  { "name": "409-SRV-VC1", "train": "409",  "voiture": "VC1", "ip": "10.136.75.101", "note": "Non joignable en SSH, non installé" },
+  { "name": "610-SRV-VE2", "train": "610",  "voiture": "VE2", "ip": "10.152.83.100" },
+  { "name": "610-SRV-VC1", "train": "610",  "voiture": "VC1", "ip": "10.152.83.101" }
+]

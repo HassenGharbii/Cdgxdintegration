@@ -10,6 +10,8 @@ const pino = require('pino');
 const pinoHttp = require('pino-http');
 const http = require('http');
 const https = require('https');
+const fs = require('fs');
+const path = require('path');
 
 const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
 
@@ -457,7 +459,88 @@ app.get('/api/comptage-passagers/train-state', async (req, res) => {
 // Live MJPEG stream — piped through so the browser only ever talks to
 // VITE_API_URL, never the Jetson's address directly.
 app.get('/api/comptage-passagers/instances/:id/stream', (req, res) => {
-  const target = `${TX2_API_URL}/api/instances/${req.params.id}/stream`;
+  pipeStream(`${TX2_API_URL}/api/instances/${req.params.id}/stream`, req, res);
+});
+
+// ─── Several Jetsons (one or two per train) ──────────────────────────────────
+// The list lives in jetsons.json (bind-mounted, see docker-compose.yml) and is
+// re-read on every call: adding a train = editing that file, no restart.
+// Without the file, the single TX2_API_URL Jetson is used as before.
+// Only Jetsons from that list can be reached (the browser never sends an IP).
+const JETSONS_FILE = process.env.JETSONS_FILE || path.join(__dirname, 'jetsons.json');
+const JETSON_TIMEOUT_MS = 4000;
+const SAFE_ID = /^[A-Za-z0-9_-]+$/;
+
+const loadJetsons = () => {
+  try {
+    const list = JSON.parse(fs.readFileSync(JETSONS_FILE, 'utf8'));
+    return list
+      .filter((j) => j && j.ip)
+      .map((j) => ({
+        id: String(j.name || j.ip).replace(/[^A-Za-z0-9_-]/g, '_'),
+        name: j.name || j.ip,
+        train: j.train != null ? String(j.train) : '',
+        voiture: j.voiture || '',
+        note: j.note || '',
+        ip: j.ip,
+        tx2Url: `http://${j.ip}:${j.tx2_port || 8000}`,
+        mqttUrl: `http://${j.ip}:${j.mqtt_port || 8001}`,
+      }));
+  } catch (err) {
+    if (err.code !== 'ENOENT') logger.error({ err }, 'jetsons.json unreadable, falling back to TX2_API_URL');
+    const host = new URL(TX2_API_URL).hostname;
+    return [{ id: 'default', name: 'Serveur IA', train: '', voiture: '', ip: host,
+      tx2Url: TX2_API_URL, mqttUrl: `http://${host}:8001` }];
+  }
+};
+
+const findJetson = (jid) => loadJetsons().find((j) => j.id === jid);
+
+const fetchJson = async (url, options = {}) => {
+  const r = await fetch(url, { ...options, signal: AbortSignal.timeout(JETSON_TIMEOUT_MS) });
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  return r.json();
+};
+
+// Every Jetson in parallel: its tx2 instances (cameras + counts) and its
+// mqtt-service train state. One Jetson down does not block the others.
+app.get('/api/comptage-passagers/jetsons', async (req, res) => {
+  const data = await Promise.all(loadJetsons().map(async (j) => {
+    const [inst, state] = await Promise.allSettled([
+      fetchJson(`${j.tx2Url}/api/instances`),
+      fetchJson(`${j.mqttUrl}/state`),
+    ]);
+    const online = inst.status === 'fulfilled';
+    if (!online) logger.warn({ jetson: j.name, err: inst.reason?.message }, 'tx2 unreachable');
+    return {
+      id: j.id, name: j.name, train: j.train, voiture: j.voiture, note: j.note, ip: j.ip,
+      online,
+      instances: online && Array.isArray(inst.value) ? inst.value : [],
+      train_state: state.status === 'fulfilled' ? state.value : null,
+    };
+  }));
+  res.json({ success: true, data });
+});
+
+app.post('/api/comptage-passagers/jetsons/:jid/instances/:id/:action(start|stop)', authenticateToken, async (req, res) => {
+  const j = findJetson(req.params.jid);
+  if (!j || !SAFE_ID.test(req.params.id)) return res.status(404).json({ success: false, error: 'Jetson ou caméra inconnue' });
+  try {
+    const body = await fetchJson(`${j.tx2Url}/api/instances/${req.params.id}/${req.params.action}`, { method: 'POST' });
+    res.json({ success: true, data: body });
+  } catch (err) {
+    logger.error({ err, jetson: j.name }, 'tx2 action failed');
+    res.status(502).json({ success: false, error: `Serveur IA ${j.name} injoignable` });
+  }
+});
+
+app.get('/api/comptage-passagers/jetsons/:jid/instances/:id/stream', (req, res) => {
+  const j = findJetson(req.params.jid);
+  if (!j || !SAFE_ID.test(req.params.id)) return res.status(404).end();
+  pipeStream(`${j.tx2Url}/api/instances/${req.params.id}/stream`, req, res);
+});
+
+function pipeStream(target, req, res) {
   const client = target.startsWith('https') ? https : http;
 
   const upstream = client.get(target, (upstreamRes) => {
@@ -475,7 +558,7 @@ app.get('/api/comptage-passagers/instances/:id/stream', (req, res) => {
   });
 
   req.on('close', () => upstream.destroy());
-});
+}
 
 // ─── Alarms (Milestone XProtect, via the alarms-poller service) ──────────────
 // camera_alarms is populated by alarms-poller/xprotect_alarms.py and matched

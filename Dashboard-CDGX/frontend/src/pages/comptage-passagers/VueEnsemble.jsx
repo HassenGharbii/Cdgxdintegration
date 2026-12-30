@@ -6,6 +6,7 @@ import {
   faArrowRightFromBracket,
   faVideo,
   faTrain,
+  faServer,
   faPlay,
   faStop,
   faTriangleExclamation,
@@ -16,32 +17,55 @@ import DashboardShell from '../../components/dashboard/DashboardShell';
 import ChartCard from '../../components/dashboard/ChartCard';
 import StatTile from '../../components/dashboard/StatTile';
 
-const INSTANCES_POLL_MS = 3000;
-const TRAIN_POLL_MS = 2000;
-// Direct to the Jetson's mqtt_minimal.py viewer — bypasses tx2/backend for
-// this one card. Requires CORS enabled on that FastAPI app (allow_origins=["*"]).
-const MQTT_API_URL = 'http://10.136.115.100:8001';
+// One call returns every Jetson (from backend/jetsons.json) with its cameras,
+// counts and train state; the backend queries them in parallel.
+const JETSONS_POLL_MS = 3000;
 
 const authHeaders = () => {
   const token = localStorage.getItem('token');
   return token ? { Authorization: `Bearer ${token}` } : {};
 };
 
-async function callInstanceAction(id, action) {
-  await fetch(`${API_URL}/api/comptage-passagers/instances/${id}/${action}`, {
-    method: 'POST',
-    headers: authHeaders(),
-  });
-}
+const instanceUrl = (jetsonId, instanceId) =>
+  `${API_URL}/api/comptage-passagers/jetsons/${encodeURIComponent(jetsonId)}/instances/${encodeURIComponent(instanceId)}`;
 
-const InstanceRow = ({ inst, t, onChanged }) => {
+const sumCounts = (instances) =>
+  instances.reduce(
+    (acc, i) => ({
+      in: acc.in + (i.counts?.in_count ?? 0),
+      out: acc.out + (i.counts?.out_count ?? 0),
+      current: acc.current + (i.counts?.current ?? 0),
+      total: acc.total + (i.counts?.total ?? 0),
+      running: acc.running + (i.status === 'running' ? 1 : 0),
+      cameras: acc.cameras + 1,
+    }),
+    { in: 0, out: 0, current: 0, total: 0, running: 0, cameras: 0 }
+  );
+
+const Pill = ({ ok, children, t }) => (
+  <span
+    className="inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-semibold"
+    style={{
+      background: ok ? 'rgba(31,157,85,0.15)' : 'rgba(192,57,43,0.15)',
+      color: ok ? t.goodText : t.criticalText,
+    }}
+  >
+    {children}
+  </span>
+);
+
+const InstanceRow = ({ jetsonId, inst, t, onChanged }) => {
   const [busy, setBusy] = useState(false);
+  const [showVideo, setShowVideo] = useState(false);
   const counting = inst.counting;
 
   const toggle = async () => {
     setBusy(true);
     try {
-      await callInstanceAction(inst.id, counting ? 'stop' : 'start');
+      await fetch(`${instanceUrl(jetsonId, inst.id)}/${counting ? 'stop' : 'start'}`, {
+        method: 'POST',
+        headers: authHeaders(),
+      });
       onChanged();
     } finally {
       setBusy(false);
@@ -49,113 +73,197 @@ const InstanceRow = ({ inst, t, onChanged }) => {
   };
 
   return (
-    <tr className="border-t" style={{ borderColor: t.border }}>
-      <td className="py-2.5 pr-3">
-        <div className="flex items-center gap-2.5">
-          <img
-            src={`${API_URL}/api/comptage-passagers/instances/${inst.id}/stream`}
-            alt=""
-            className="h-9 w-14 rounded-lg object-cover"
-            style={{ background: t.cardSoft }}
-          />
-          <span className="font-medium" style={{ color: t.inkPrimary }}>{inst.name}</span>
-        </div>
-      </td>
-      <td className="py-2.5 pr-3" style={{ color: t.inkSecondary }}>{inst.status}</td>
-      <td className="py-2.5 pr-3">
-        <span
-          className="rounded-full px-2 py-0.5 text-[11px] font-semibold"
-          style={{
-            background: counting ? 'rgba(31,157,85,0.15)' : t.seriesTrack,
-            color: counting ? t.goodText : t.inkMuted,
-          }}
-        >
-          {counting ? 'Comptage actif' : 'En pause'}
+    <>
+      <tr className="border-t" style={{ borderColor: t.border }}>
+        <td className="py-2.5 pr-3 font-medium" style={{ color: t.inkPrimary }}>{inst.name}</td>
+        <td className="py-2.5 pr-3" style={{ color: t.inkSecondary }}>{inst.status}</td>
+        <td className="py-2.5 pr-3">
+          <span
+            className="rounded-full px-2 py-0.5 text-[11px] font-semibold"
+            style={{
+              background: counting ? 'rgba(31,157,85,0.15)' : t.seriesTrack,
+              color: counting ? t.goodText : t.inkMuted,
+            }}
+          >
+            {counting ? 'Comptage actif' : 'En pause'}
+          </span>
+        </td>
+        <td className="py-2.5 pr-3 text-right" style={{ color: t.inkPrimary }}>{inst.counts.in_count}</td>
+        <td className="py-2.5 pr-3 text-right" style={{ color: t.inkPrimary }}>{inst.counts.out_count}</td>
+        <td className="py-2.5 pr-3 text-right" style={{ color: t.inkPrimary }}>{inst.counts.current}</td>
+        <td className="py-2.5 pr-3 text-right font-semibold" style={{ color: t.inkPrimary }}>{inst.counts.total}</td>
+        <td className="py-2.5 text-right">
+          <div className="inline-flex gap-1.5">
+            <button
+              onClick={() => setShowVideo((v) => !v)}
+              className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-semibold"
+              style={{ background: t.cardSoft, color: t.inkSecondary }}
+            >
+              <FontAwesomeIcon icon={faVideo} className="text-[10px]" />
+              {showVideo ? 'Masquer' : 'Vidéo'}
+            </button>
+            <button
+              onClick={toggle}
+              disabled={busy}
+              className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-opacity disabled:opacity-50"
+              style={{
+                background: counting ? 'rgba(192,57,43,0.12)' : 'rgba(47,111,237,0.12)',
+                color: counting ? t.criticalText : t.series,
+              }}
+            >
+              <FontAwesomeIcon icon={counting ? faStop : faPlay} className="text-[10px]" />
+              {counting ? 'Stop' : 'Start'}
+            </button>
+          </div>
+        </td>
+      </tr>
+      {showVideo && (
+        <tr>
+          <td colSpan={8} className="pb-3">
+            {/* Only loaded on demand: one live stream per open row, through the backend. */}
+            <img
+              src={`${instanceUrl(jetsonId, inst.id)}/stream`}
+              alt={inst.name}
+              className="max-h-64 rounded-lg"
+              style={{ background: t.cardSoft }}
+            />
+          </td>
+        </tr>
+      )}
+    </>
+  );
+};
+
+const JetsonSection = ({ jetson, t, onChanged }) => {
+  const s = sumCounts(jetson.instances);
+  const st = jetson.train_state;
+  const ts = st?.train_state ?? {};
+  const topo = st?.topology ?? {};
+
+  return (
+    <div className="rounded-xl border p-4" style={{ borderColor: t.border, background: t.cardSoft }}>
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+        <span className="inline-flex items-center gap-2 text-sm font-semibold" style={{ color: t.inkPrimary }}>
+          <FontAwesomeIcon icon={faServer} style={{ color: t.inkMuted }} />
+          {jetson.name}
         </span>
-      </td>
-      <td className="py-2.5 pr-3 text-right" style={{ color: t.inkPrimary }}>{inst.counts.in_count}</td>
-      <td className="py-2.5 pr-3 text-right" style={{ color: t.inkPrimary }}>{inst.counts.out_count}</td>
-      <td className="py-2.5 pr-3 text-right" style={{ color: t.inkPrimary }}>{inst.counts.current}</td>
-      <td className="py-2.5 pr-3 text-right font-semibold" style={{ color: t.inkPrimary }}>{inst.counts.total}</td>
-      <td className="py-2.5 text-right">
-        <button
-          onClick={toggle}
-          disabled={busy}
-          className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-opacity disabled:opacity-50"
-          style={{
-            background: counting ? 'rgba(192,57,43,0.12)' : 'rgba(47,111,237,0.12)',
-            color: counting ? t.criticalText : t.series,
-          }}
-        >
-          <FontAwesomeIcon icon={counting ? faStop : faPlay} className="text-[10px]" />
-          {counting ? 'Stop' : 'Start'}
-        </button>
-      </td>
-    </tr>
+        <span className="font-mono text-xs" style={{ color: t.inkSecondary }}>{jetson.ip}</span>
+        {jetson.voiture && (
+          <span className="text-xs" style={{ color: t.inkSecondary }}>
+            Voiture <strong style={{ color: t.inkPrimary }}>{jetson.voiture}</strong>
+          </span>
+        )}
+        <Pill ok={jetson.online} t={t}>{jetson.online ? 'En ligne' : 'Injoignable'}</Pill>
+        {jetson.note && (
+          <span
+            className="inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-semibold"
+            style={{ background: 'rgba(250,178,25,0.15)', color: t.warningText }}
+          >
+            <FontAwesomeIcon icon={faTriangleExclamation} className="text-[10px]" />
+            {jetson.note}
+          </span>
+        )}
+        {jetson.online && (
+          <span className="text-xs" style={{ color: t.inkSecondary }}>
+            Caméras <strong style={{ color: t.inkPrimary }}>{s.running} / {s.cameras}</strong>
+            {' · '}Montées <strong style={{ color: t.inkPrimary }}>{s.in}</strong>
+            {' · '}Descentes <strong style={{ color: t.inkPrimary }}>{s.out}</strong>
+            {' · '}Total <strong style={{ color: t.inkPrimary }}>{s.total}</strong>
+          </span>
+        )}
+      </div>
+
+      {st && (st.train_state || st.topology) && (
+        <div className="mt-2 flex flex-wrap items-center gap-x-6 gap-y-1 text-xs" style={{ color: t.inkSecondary }}>
+          <Pill ok={Boolean(st.counting_active)} t={t}>
+            <FontAwesomeIcon icon={faTrain} />
+            Comptage {st.counting_active ? 'ACTIF' : 'inactif'} (FR-001)
+          </Pill>
+          <span>Station : <strong style={{ color: t.inkPrimary }}>{topo.stop_label ?? '—'}</strong></span>
+          <span>Destination : <strong style={{ color: t.inkPrimary }}>{topo.destination_label ?? '—'}</strong></span>
+          <span>
+            Vitesse : <strong style={{ color: t.inkPrimary }}>
+              {ts.speed_kmh != null ? `${Number(ts.speed_kmh).toFixed(1)} km/h` : '—'}
+            </strong>
+          </span>
+          <span>Cabine active : <strong style={{ color: t.inkPrimary }}>{ts.cab_active ? ts.active_cab_id : 'non'}</strong></span>
+        </div>
+      )}
+
+      <div className="mt-3">
+        {!jetson.online ? (
+          <p className="text-sm" style={{ color: t.inkMuted }}>
+            Serveur IA injoignable depuis le dashboard (réseau ou Jetson éteint).
+          </p>
+        ) : jetson.instances.length === 0 ? (
+          <p className="text-sm" style={{ color: t.inkMuted }}>Aucune caméra de comptage créée sur ce Jetson.</p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="text-left text-[11px] font-semibold uppercase tracking-wide" style={{ color: t.inkMuted }}>
+                  <th className="pb-2 pr-3">Caméra</th>
+                  <th className="pb-2 pr-3">Statut</th>
+                  <th className="pb-2 pr-3">Comptage</th>
+                  <th className="pb-2 pr-3 text-right">In</th>
+                  <th className="pb-2 pr-3 text-right">Out</th>
+                  <th className="pb-2 pr-3 text-right">Présents</th>
+                  <th className="pb-2 pr-3 text-right">Total</th>
+                  <th className="pb-2 text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {jetson.instances.map((inst) => (
+                  <InstanceRow key={inst.id} jetsonId={jetson.id} inst={inst} t={t} onChanged={onChanged} />
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </div>
   );
 };
 
 const VueEnsemble = () => {
-  const [instances, setInstances] = useState([]);
-  const [trainState, setTrainState] = useState(null);
+  const [jetsons, setJetsons] = useState([]);
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState(null);
+  const [trainFilter, setTrainFilter] = useState('all');
 
-  const refreshInstances = async () => {
+  const refresh = async () => {
     try {
-      const res = await fetch(`${API_URL}/api/comptage-passagers/instances`);
+      const res = await fetch(`${API_URL}/api/comptage-passagers/jetsons`);
       const json = await res.json();
       if (json.success) {
-        setInstances(json.data);
+        setJetsons(json.data);
         setError(null);
       } else {
         setError(json.error);
       }
     } catch {
-      setError('Service de comptage (tx2) injoignable');
+      setError('Backend du dashboard injoignable');
     } finally {
       setLoaded(true);
     }
   };
 
-  const refreshTrainState = async () => {
-    try {
-      const res = await fetch(`${MQTT_API_URL}/state`);
-      const json = await res.json();
-      setTrainState(json);
-    } catch {
-      setTrainState(null);
-    }
-  };
-
   useEffect(() => {
-    refreshInstances();
-    refreshTrainState();
-    const i1 = setInterval(refreshInstances, INSTANCES_POLL_MS);
-    const i2 = setInterval(refreshTrainState, TRAIN_POLL_MS);
-    return () => {
-      clearInterval(i1);
-      clearInterval(i2);
-    };
+    refresh();
+    const i = setInterval(refresh, JETSONS_POLL_MS);
+    return () => clearInterval(i);
   }, []);
 
-  const totals = instances.reduce(
-    (acc, i) => ({
-      in: acc.in + i.counts.in_count,
-      out: acc.out + i.counts.out_count,
-      total: acc.total + i.counts.total,
-    }),
-    { in: 0, out: 0, total: 0 }
+  const trains = [...new Set(jetsons.map((j) => j.train || '—'))].sort((a, b) =>
+    a.localeCompare(b, 'fr', { numeric: true })
   );
-  const camerasOnline = instances.filter((i) => i.status === 'running').length;
-
-  const ts = trainState?.train_state ?? {};
-  const topo = trainState?.topology ?? {};
-  const hasTrainData = trainState && (trainState.train_state || trainState.topology);
-  const countingShouldBeActive = trainState ? Boolean(trainState.counting_active) : null;
+  const visible = trainFilter === 'all' ? jetsons : jetsons.filter((j) => (j.train || '—') === trainFilter);
+  const totals = sumCounts(visible.flatMap((j) => j.instances));
+  const online = visible.filter((j) => j.online).length;
+  const visibleTrains = trains.filter((tr) => trainFilter === 'all' || tr === trainFilter);
 
   return (
-    <DashboardShell title="Vue d'ensemble" subtitle="Comptage passagers · synthèse globale">
+    <DashboardShell title="Vue d'ensemble" subtitle="Comptage passagers · tous les trains et serveurs IA">
       {(t) => (
         <>
           {error && (
@@ -175,89 +283,62 @@ const VueEnsemble = () => {
             </div>
           ) : (
             <>
-              {/* KPI row */}
-              <div className="grid grid-cols-1 gap-4 fade-up sm:grid-cols-2 xl:grid-cols-4">
+              {/* KPI row: totals of the selected train(s) */}
+              <div className="grid grid-cols-1 gap-4 fade-up sm:grid-cols-2 xl:grid-cols-5">
                 <StatTile label="Total comptés" value={totals.total} icon={faUsers} t={t} />
                 <StatTile label="Montées" value={totals.in} icon={faArrowRightToBracket} iconColor={t.goodText} t={t} />
                 <StatTile label="Descentes" value={totals.out} icon={faArrowRightFromBracket} t={t} />
-                <StatTile
-                  label="Caméras actives"
-                  value={camerasOnline}
-                  unit={`/ ${instances.length}`}
-                  icon={faVideo}
-                  t={t}
-                />
+                <StatTile label="Caméras actives" value={totals.running} unit={`/ ${totals.cameras}`} icon={faVideo} t={t} />
+                <StatTile label="Serveurs IA en ligne" value={online} unit={`/ ${visible.length}`} icon={faServer} t={t} />
               </div>
 
-              {/* Train state banner — FR-001: counting active iff in_station && cab_active */}
-              <ChartCard
-                title="État train"
-                subtitle="Source : MQTT MDR-6 (10.136.115.96) via le Jetson"
-                t={t}
-                className="fade-up-1"
-              >
-                {!hasTrainData ? (
-                  <p className="text-sm" style={{ color: t.inkMuted }}>
-                    Aucune donnée train reçue pour l'instant.
-                  </p>
-                ) : (
-                  <div className="flex flex-wrap items-center gap-x-8 gap-y-3">
-                    <span
-                      className="inline-flex items-center gap-2 rounded-full px-3 py-1 text-xs font-semibold"
+              {/* Train filter */}
+              <div className="flex flex-wrap items-center gap-2 fade-up-1">
+                {['all', ...trains].map((tr) => {
+                  const active = trainFilter === tr;
+                  return (
+                    <button
+                      key={tr}
+                      onClick={() => setTrainFilter(tr)}
+                      className="rounded-full border px-3 py-1 text-xs font-semibold"
                       style={{
-                        background: countingShouldBeActive ? 'rgba(31,157,85,0.15)' : 'rgba(192,57,43,0.15)',
-                        color: countingShouldBeActive ? t.goodText : t.criticalText,
+                        borderColor: active ? t.series : t.border,
+                        background: active ? t.seriesTrack : t.card,
+                        color: active ? t.series : t.inkSecondary,
                       }}
                     >
-                      <FontAwesomeIcon icon={faTrain} />
-                      Comptage {countingShouldBeActive ? 'ACTIF' : 'inactif'} (règle FR-001)
-                    </span>
-                    <span className="text-sm" style={{ color: t.inkSecondary }}>
-                      Station : <strong style={{ color: t.inkPrimary }}>{topo.stop_label ?? '—'}</strong>
-                    </span>
-                    <span className="text-sm" style={{ color: t.inkSecondary }}>
-                      Destination : <strong style={{ color: t.inkPrimary }}>{topo.destination_label ?? '—'}</strong>
-                    </span>
-                    <span className="text-sm" style={{ color: t.inkSecondary }}>
-                      Vitesse : <strong style={{ color: t.inkPrimary }}>{ts.speed_kmh != null ? `${Number(ts.speed_kmh).toFixed(1)} km/h` : '—'}</strong>
-                    </span>
-                    <span className="text-sm" style={{ color: t.inkSecondary }}>
-                      Cabine active : <strong style={{ color: t.inkPrimary }}>{ts.cab_active ? ts.active_cab_id : 'non'}</strong>
-                    </span>
-                  </div>
-                )}
-              </ChartCard>
+                      {tr === 'all' ? 'Tous les trains' : `Train ${tr}`}
+                    </button>
+                  );
+                })}
+              </div>
 
-              {/* Instances table */}
-              <ChartCard title="Points de comptage" subtitle="Une ligne par caméra (instance tx2)" t={t} className="fade-up-2">
-                {instances.length === 0 ? (
-                  <p className="text-sm" style={{ color: t.inkMuted }}>
-                    Aucune instance de comptage créée sur tx2 pour l'instant.
-                  </p>
-                ) : (
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-sm">
-                      <thead>
-                        <tr className="text-left text-[11px] font-semibold uppercase tracking-wide" style={{ color: t.inkMuted }}>
-                          <th className="pb-2 pr-3">Caméra</th>
-                          <th className="pb-2 pr-3">Statut</th>
-                          <th className="pb-2 pr-3">Comptage</th>
-                          <th className="pb-2 pr-3 text-right">In</th>
-                          <th className="pb-2 pr-3 text-right">Out</th>
-                          <th className="pb-2 pr-3 text-right">Présents</th>
-                          <th className="pb-2 pr-3 text-right">Total</th>
-                          <th className="pb-2 text-right">Action</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {instances.map((inst) => (
-                          <InstanceRow key={inst.id} inst={inst} t={t} onChanged={refreshInstances} />
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              </ChartCard>
+              {jetsons.length === 0 && (
+                <p className="text-sm" style={{ color: t.inkMuted }}>
+                  Aucun serveur IA configuré (backend/jetsons.json).
+                </p>
+              )}
+
+              {/* One card per train, one block per Jetson */}
+              {visibleTrains.map((tr) => {
+                const list = jetsons.filter((j) => (j.train || '—') === tr);
+                const s = sumCounts(list.flatMap((j) => j.instances));
+                return (
+                  <ChartCard
+                    key={tr}
+                    title={`Train ${tr}`}
+                    subtitle={`${list.filter((j) => j.online).length} / ${list.length} serveur(s) IA en ligne · ${s.running} / ${s.cameras} caméras actives · ${s.total} comptés`}
+                    t={t}
+                    className="fade-up-2"
+                  >
+                    <div className="flex flex-col gap-3">
+                      {list.map((j) => (
+                        <JetsonSection key={j.id} jetson={j} t={t} onChanged={refresh} />
+                      ))}
+                    </div>
+                  </ChartCard>
+                );
+              })}
             </>
           )}
         </>
