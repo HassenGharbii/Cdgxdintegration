@@ -534,6 +534,42 @@ app.post('/api/comptage-passagers/jetsons/:jid/instances/:id/:action(start|stop)
   }
 });
 
+// Recent line crossings of one camera (tx2 keeps the latest ones in memory).
+app.get('/api/comptage-passagers/jetsons/:jid/instances/:id/events', async (req, res) => {
+  const j = findJetson(req.params.jid);
+  if (!j || !SAFE_ID.test(req.params.id)) return res.status(404).json({ success: false, error: 'Jetson ou caméra inconnue' });
+  try {
+    res.json({ success: true, data: await fetchJson(`${j.tx2Url}/api/instances/${req.params.id}/events`) });
+  } catch (err) {
+    res.status(502).json({ success: false, error: `Serveur IA ${j.name} injoignable` });
+  }
+});
+
+// Train alarms (alarm handle, call button) and equipment history of every
+// Jetson's mqtt-service, merged and tagged with the Jetson. ?from=&to=&limit=
+app.get('/api/comptage-passagers/events', async (req, res) => {
+  const limit = Math.max(1, Math.min(parseInt(req.query.limit, 10) || 200, 1000));
+  const qs = new URLSearchParams({ limit: String(limit) });
+  for (const k of ['from', 'to']) {
+    if (req.query[k] && !Number.isNaN(Date.parse(req.query[k]))) qs.set(k, new Date(req.query[k]).toISOString());
+  }
+  const alarms = [];
+  const equipment = [];
+  const unreachable = [];
+  await Promise.all(loadJetsons().map(async (j) => {
+    const [a, e] = await Promise.allSettled([
+      fetchJson(`${j.mqttUrl}/alarms?${qs}`),
+      fetchJson(`${j.mqttUrl}/equipment?${qs}`),
+    ]);
+    const tag = { jetson: j.name, jetson_id: j.id, train: j.train, voiture: j.voiture };
+    if (a.status === 'fulfilled' && Array.isArray(a.value)) a.value.forEach((r) => alarms.push({ ...r, ...tag }));
+    if (e.status === 'fulfilled' && Array.isArray(e.value)) e.value.forEach((r) => equipment.push({ ...r, ...tag }));
+    if (a.status === 'rejected' && e.status === 'rejected') unreachable.push(j.name);
+  }));
+  const newestFirst = (x, y) => String(y.received_at).localeCompare(String(x.received_at));
+  res.json({ success: true, data: { alarms: alarms.sort(newestFirst), equipment: equipment.sort(newestFirst), unreachable } });
+});
+
 app.get('/api/comptage-passagers/jetsons/:jid/instances/:id/stream', (req, res) => {
   const j = findJetson(req.params.jid);
   if (!j || !SAFE_ID.test(req.params.id)) return res.status(404).end();
