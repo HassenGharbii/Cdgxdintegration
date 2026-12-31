@@ -126,6 +126,7 @@ class XProtectClient:
         url = f'{XPROTECT_BASE_URL}{path}'
         sep = '&' if '?' in path else '?'
         items = []
+        seen = set()
         for page in range(XPROTECT_MAX_PAGES):
             skip = page * XPROTECT_PAGE_SIZE
             page_url = f'{url}{sep}skip={skip}&top={XPROTECT_PAGE_SIZE}'
@@ -134,8 +135,13 @@ class XProtectClient:
                 print(f"[DEBUG] GET {page_url} -> {resp.status_code}: {resp.text[:debug_chars]}")
             resp.raise_for_status()
             batch = resp.json().get('array', [])
-            items.extend(batch)
-            if len(batch) < XPROTECT_PAGE_SIZE:
+            # This server ignores skip/top and returns the same first page every
+            # time: stop as soon as a page brings nothing new, instead of
+            # re-fetching it XPROTECT_MAX_PAGES times every cycle.
+            fresh = [x for x in batch if x.get('id') not in seen]
+            seen.update(x.get('id') for x in fresh)
+            items.extend(fresh)
+            if len(batch) < XPROTECT_PAGE_SIZE or not fresh:
                 break
         else:
             print(f"[WARN] Hit XPROTECT_MAX_PAGES ({XPROTECT_MAX_PAGES}) paging {path} — "
